@@ -11,20 +11,23 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
+    concurrency: modernpdf-nuget-production
     runs-on: ubuntu-latest
     environment: Production
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: 10.0.x
 
@@ -41,16 +44,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Ensure tag does not exist
+      - name: Verify source for a release retry
+        id: source
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
         run: |
-          TAG="${{ steps.vars.outputs.tag }}"
           if git show-ref --tags --verify --quiet "refs/tags/$TAG"; then
-            echo "Tag $TAG already exists locally."
-            exit 1
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
-            echo "Tag $TAG already exists on origin."
-            exit 1
+            # A failed push may have left a tag. Only publishing configuration
+            # and the repository overview may have changed since that tag.
+            git merge-base --is-ancestor "refs/tags/$TAG" HEAD
+            git diff --exit-code "refs/tags/$TAG" HEAD -- . ':!.github/workflows/release.yml' ':!README.md'
+            git checkout --detach "refs/tags/$TAG"
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Ensure package version is not already on NuGet
@@ -95,7 +100,14 @@ jobs:
           --no-build
           --output ./artifacts/nupkg
 
+      - name: Authenticate with NuGet via GitHub OIDC
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Create and push git tag
+        if: steps.source.outputs.reuse != 'true'
         run: |
           TAG="${{ steps.vars.outputs.tag }}"
           git config user.name "github-actions[bot]"
@@ -104,16 +116,18 @@ jobs:
           git push origin "$TAG"
 
       - name: Publish to NuGet
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: >
           dotnet nuget push ./artifacts/nupkg/*.nupkg
-          --api-key ${{ secrets.NUGET_API_KEY }}
+          --api-key "$NUGET_API_KEY"
           --source https://api.nuget.org/v3/index.json
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.vars.outputs.tag }}
-          name: ${{ steps.vars.outputs.tag }}
-          generate_release_notes: true
-          prerelease: ${{ inputs.prerelease }}
-          files: artifacts/nupkg/*.nupkg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.vars.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          gh release create "$TAG" artifacts/nupkg/*.nupkg --verify-tag \
+            --title "$TAG" --generate-notes --prerelease="$PRERELEASE"
