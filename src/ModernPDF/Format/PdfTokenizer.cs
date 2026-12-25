@@ -162,6 +162,29 @@ internal static class PdfTokenizer
 
                 char escaped = (char)data[position];
                 position++;
+                if (escaped is >= '0' and <= '7')
+                {
+                    int octet = escaped - '0';
+                    for (int digit = 1; digit < 3 && position < data.Length
+                        && data[position] is >= (byte)'0' and <= (byte)'7'; digit++)
+                    {
+                        octet = (octet * 8) + data[position++] - '0';
+                    }
+
+                    builder.Append((char)(octet & 255));
+                    continue;
+                }
+
+                if (escaped is '\r' or '\n')
+                {
+                    if (escaped == '\r' && position < data.Length && data[position] == '\n')
+                    {
+                        position++;
+                    }
+
+                    continue;
+                }
+
                 builder.Append(DecodeEscapedCharacter(escaped));
                 continue;
             }

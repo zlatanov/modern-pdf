@@ -59,17 +59,15 @@ internal static class PdfTextExtractor
 
     private static string ExtractPageCore(PdfPageModel page, IReadOnlyDictionary<PdfObjectId, PdfIndirectObject> objectMap)
     {
-        StringBuilder builder = new();
-        IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>> toUnicodeByFont =
-            BuildToUnicodeMapsForPage(page.Resources, objectMap);
-
-        foreach (PdfStreamObject streamObject in ResolveContentStreams(page.Contents, objectMap))
+        var maps = BuildToUnicodeMapsForPage(page.Resources, objectMap);
+        List<PdfToken> tokens = [];
+        foreach (PdfStreamObject stream in ResolveContentStreams(page.Contents, objectMap))
         {
-            byte[] decodedContent = PdfFileReader.DecodeStreamDataForExtraction(streamObject, context: "Page content stream");
-            builder.Append(ExtractTextFromContentStream(decodedContent, toUnicodeByFont));
+            tokens.AddRange(PdfTokenizer.Tokenize(
+                PdfFileReader.DecodeStreamDataForExtraction(stream, context: "Page content stream")));
         }
 
-        return builder.ToString();
+        return ExtractTextFromTokens(tokens, maps);
     }
 
     private static IEnumerable<PdfStreamObject> ResolveContentStreams(
@@ -130,13 +128,12 @@ internal static class PdfTextExtractor
         return map;
     }
 
-    private static string ExtractTextFromContentStream(
-        ReadOnlySpan<byte> content,
-        IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>> toUnicodeByFont)
+    private static string ExtractTextFromTokens(
+        List<PdfToken> tokens,
+        Dictionary<string, IReadOnlyDictionary<int, string>> toUnicodeByFont)
     {
         // This is intentionally operator-driven (Tf/Tj/TJ) rather than a full graphics-state interpreter.
         // It keeps extraction predictable for common text streams while remaining resilient to malformed content.
-        IReadOnlyList<PdfToken> tokens = PdfTokenizer.Tokenize(content);
         StringBuilder builder = new();
         IReadOnlyDictionary<int, string>? activeToUnicode = null;
         int index = 0;
@@ -163,7 +160,7 @@ internal static class PdfTextExtractor
                 && tokens[index + 1].Kind == PdfTokenKind.Keyword
                 && IsSingleStringTextOperator(tokens[index + 1].Lexeme))
             {
-                builder.Append(DecodeTextToken(token, activeToUnicode));
+                builder.Append(DecodeTextToken(ref token, activeToUnicode));
                 index += 2;
                 continue;
             }
@@ -188,7 +185,7 @@ internal static class PdfTextExtractor
                     }
                     else if (depth == 1 && IsTextStringToken(itemToken))
                     {
-                        strings.Add(DecodeTextToken(itemToken, activeToUnicode));
+                        strings.Add(DecodeTextToken(ref itemToken, activeToUnicode));
                     }
 
                     index++;
@@ -237,11 +234,18 @@ internal static class PdfTextExtractor
         return token.Kind is PdfTokenKind.Integer or PdfTokenKind.Real;
     }
 
-    internal static string DecodeTextToken(PdfToken token, IReadOnlyDictionary<int, string>? cidToUnicode)
+    internal static string DecodeTextToken(ref PdfToken token, IReadOnlyDictionary<int, string>? cidToUnicode)
     {
         if (token.Kind == PdfTokenKind.String)
         {
-            return token.Lexeme;
+            if (cidToUnicode is not IdentityCidMap)
+            {
+                return token.Lexeme;
+            }
+
+            // Literal and hex syntax encode the same CID bytes. Preserve the encoded
+            // units for width calculation and hard redaction as well as extraction.
+            token = new PdfToken(PdfTokenKind.HexString, Convert.ToHexString(Encoding.Latin1.GetBytes(token.Lexeme)));
         }
 
         byte[] bytes;
@@ -322,11 +326,18 @@ internal static class PdfTextExtractor
             byte[] decodedToUnicode = PdfFileReader.DecodeStreamDataForExtraction(
                 resolvedToUnicodeStream,
                 context: $"ToUnicode stream for font /{fontEntry.Key}");
-            maps[fontEntry.Key] = ParseToUnicodeMap(decodedToUnicode);
+            Dictionary<int, string> map = ParseToUnicodeMap(decodedToUnicode);
+            maps[fontEntry.Key] = TryGetDictionaryEntry(resolvedFontDictionary, "Encoding", out PdfObject? encoding)
+                && encoding is PdfNameObject { Value: "Identity-H" or "Identity-V" }
+                ? new IdentityCidMap(map)
+                : map;
         }
 
         return maps;
     }
+
+    private sealed class IdentityCidMap(Dictionary<int, string> entries)
+        : System.Collections.ObjectModel.ReadOnlyDictionary<int, string>(entries);
 
     private static Dictionary<int, string> ParseToUnicodeMap(ReadOnlySpan<byte> bytes)
     {

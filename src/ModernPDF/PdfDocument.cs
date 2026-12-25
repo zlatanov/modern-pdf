@@ -5827,25 +5827,61 @@ public sealed class PdfDocument
                 PdfTextExtractor.BuildToUnicodeMapsForPage(page.Resources, objectMap);
             IReadOnlyDictionary<string, PdfFontGlyphWidths> fontWidthsByFont =
                 BuildFontWidthMapsForPage(page.Resources, objectMap);
-            foreach (PdfObjectId streamId in EnumerateContentStreamReferences(page.Contents))
-            {
-                PdfStreamObject stream = RequireStreamObject(streamId, "Page contents");
-                string content = DecodeContentStreamText(stream, $"Page content stream {streamId}");
-                regions.AddRange(ExtractTextRegionsFromStream(content, currentPageIndex, streamId, toUnicodeByFont, fontWidthsByFont));
-            }
+            regions.AddRange(ExtractTextRegionsFromPage(ReadPageTokens(page), currentPageIndex, toUnicodeByFont, fontWidthsByFont));
         }
 
         return regions;
     }
 
-    private static List<PdfTextRegion> ExtractTextRegionsFromStream(
-        string content,
+    // A /Contents array is one operator sequence. Preserve stream-local token
+    // indices so an edit rewrites only the streams containing selected text.
+    private sealed record TokenRange(PdfObjectId Id, int Start, int End);
+
+    private sealed class PageTokens
+    {
+        public List<PdfToken> Tokens { get; } = [];
+        public List<TokenRange> Streams { get; } = [];
+
+        public PdfTextAnchorKey Anchor(int index)
+        {
+            int low = 0;
+            int high = Streams.Count - 1;
+            while (low < high)
+            {
+                int mid = low + (high - low) / 2;
+                if (Streams[mid].End <= index)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+
+            TokenRange range = Streams[low];
+            return new(range.Id.ObjectNumber, range.Id.GenerationNumber, index - range.Start);
+        }
+    }
+
+    private PageTokens ReadPageTokens(PdfPageModel page)
+    {
+        PageTokens result = new();
+        foreach (PdfObjectId id in EnumerateContentStreamReferences(page.Contents))
+        {
+            int start = result.Tokens.Count;
+            PdfStreamObject stream = RequireStreamObject(id, "Page contents");
+            result.Tokens.AddRange(PdfTokenizer.Tokenize(
+                PdfFileReader.DecodeStreamDataForExtraction(stream, $"Page content stream {id}")));
+            result.Streams.Add(new(id, start, result.Tokens.Count));
+        }
+
+        return result;
+    }
+
+    private static List<PdfTextRegion> ExtractTextRegionsFromPage(
+        PageTokens page,
         int pageIndex,
-        PdfObjectId streamId,
         IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>> toUnicodeByFont,
         IReadOnlyDictionary<string, PdfFontGlyphWidths> fontWidthsByFont)
     {
-        IReadOnlyList<PdfToken> tokens = PdfTokenizer.Tokenize(ContentStreamEncoding.GetBytes(content));
+        List<PdfToken> tokens = page.Tokens;
         List<PdfTextRegion> regions = [];
 
         bool inTextObject = false;
@@ -5995,7 +6031,7 @@ public sealed class PdfDocument
                 && tokens[index + 1].Kind == PdfTokenKind.Keyword
                 && IsSingleStringTextOperator(tokens[index + 1].Lexeme))
             {
-                string segment = PdfTextExtractor.DecodeTextToken(token, activeToUnicode);
+                string segment = PdfTextExtractor.DecodeTextToken(ref token, activeToUnicode);
                 if (lastShownBaselineY is double previousBaselineY)
                 {
                     double shownDelta = Math.Abs(textY - previousBaselineY);
@@ -6015,7 +6051,7 @@ public sealed class PdfDocument
                     characterSpacing,
                     wordSpacing,
                     horizontalScale);
-                AddTextRegion(regions, pageIndex, segment, textX, textY, segmentWidth, fontSize, effectiveLineHeight, streamId, index);
+                AddTextRegion(regions, pageIndex, segment, textX, textY, segmentWidth, fontSize, effectiveLineHeight, page.Anchor(index));
                 textX += segmentWidth;
                 lastShownBaselineY = textY;
                 index += 2;
@@ -6074,7 +6110,7 @@ public sealed class PdfDocument
 
                         if (PdfTextExtractor.IsTextStringToken(item))
                         {
-                            string segment = PdfTextExtractor.DecodeTextToken(item, activeToUnicode);
+                            string segment = PdfTextExtractor.DecodeTextToken(ref item, activeToUnicode);
                             if (lastShownBaselineY is double previousBaselineY)
                             {
                                 double shownDelta = Math.Abs(textY - previousBaselineY);
@@ -6094,7 +6130,7 @@ public sealed class PdfDocument
                                 characterSpacing,
                                 wordSpacing,
                                 horizontalScale);
-                            AddTextRegion(regions, pageIndex, segment, textX, textY, segmentWidth, fontSize, effectiveLineHeight, streamId, itemIndex);
+                            AddTextRegion(regions, pageIndex, segment, textX, textY, segmentWidth, fontSize, effectiveLineHeight, page.Anchor(itemIndex));
                             textX += segmentWidth;
                             lastShownBaselineY = textY;
                         }
@@ -6124,8 +6160,7 @@ public sealed class PdfDocument
         double width,
         double fontSize,
         double lineHeight,
-        PdfObjectId streamId,
-        int stringTokenIndex)
+        PdfTextAnchorKey anchor)
     {
         if (string.IsNullOrEmpty(segment))
         {
@@ -6150,9 +6185,9 @@ public sealed class PdfDocument
             y,
             width,
             height,
-            streamId.ObjectNumber,
-            streamId.GenerationNumber,
-            stringTokenIndex,
+            anchor.StreamObjectNumber,
+            anchor.StreamObjectGeneration,
+            anchor.StringTokenIndex,
             fontSize));
     }
 
@@ -6431,7 +6466,6 @@ public sealed class PdfDocument
     {
         Dictionary<PdfObjectId, PdfIndirectObject> objectMap = PdfTextExtractor.BuildObjectMap(_file.Objects);
         List<PdfIndirectObject> objects = [.. _file.Objects];
-        HashSet<PdfObjectId> processedStreamIds = [];
         HashSet<PdfObjectId> changedStreamIds = [];
         redactionRectangles = [];
         int totalReplacements = 0;
@@ -6443,49 +6477,10 @@ public sealed class PdfDocument
                 PdfTextExtractor.BuildToUnicodeMapsForPage(page.Resources, objectMap);
             IReadOnlyDictionary<string, PdfFontGlyphWidths> fontWidthsByFont =
                 BuildFontWidthMapsForPage(page.Resources, objectMap);
-            foreach (PdfObjectId streamId in EnumerateContentStreamReferences(page.Contents))
-            {
-                PdfStreamObject stream = RequireStreamObject(streamId, "Page contents");
-                string content = DecodeContentStreamText(stream, $"Page content stream {streamId}");
-
-                if (!processedStreamIds.Add(streamId))
-                {
-                    (_, _, List<PdfRedactionRectangle> duplicateRectangles) = RewriteAnchoredHardRedactionsInStream(
-                        content,
-                        pageIndex,
-                        streamId,
-                        rangesByAnchor,
-                        options,
-                        toUnicodeByFont,
-                        fontWidthsByFont);
-                    if (duplicateRectangles.Count > 0)
-                    {
-                        redactionRectangles.AddRange(duplicateRectangles);
-                    }
-
-                    continue;
-                }
-
-                (string updatedContent, int replacements, List<PdfRedactionRectangle> streamRectangles) = RewriteAnchoredHardRedactionsInStream(
-                    content,
-                    pageIndex,
-                    streamId,
-                    rangesByAnchor,
-                    options,
-                    toUnicodeByFont,
-                    fontWidthsByFont);
-                totalReplacements += replacements;
-                if (streamRectangles.Count > 0)
-                {
-                    redactionRectangles.AddRange(streamRectangles);
-                }
-
-                if (!string.Equals(updatedContent, content, StringComparison.Ordinal))
-                {
-                    ReplaceObject(objects, streamId, new PdfStreamObject(stream.Dictionary, EncodeContentStreamText(stream, updatedContent, $"Page content stream {streamId}")));
-                    changedStreamIds.Add(streamId);
-                }
-            }
+            PageTokens content = ReadPageTokens(page);
+            totalReplacements += RewriteAnchoredHardRedactionsOnPage(
+                content, pageIndex, rangesByAnchor, options, toUnicodeByFont, fontWidthsByFont,
+                redactionRectangles, changedStreamIds, objects);
         }
 
         if (changedStreamIds.Count == 0)
@@ -6510,19 +6505,20 @@ public sealed class PdfDocument
         return totalReplacements;
     }
 
-    private static (string UpdatedContent, int Replacements, List<PdfRedactionRectangle> Rectangles) RewriteAnchoredHardRedactionsInStream(
-        string content,
+    private int RewriteAnchoredHardRedactionsOnPage(
+        PageTokens page,
         int pageIndex,
-        PdfObjectId streamId,
         IReadOnlyDictionary<PdfTextAnchorKey, List<PdfTextSelectionRange>> rangesByAnchor,
         PdfHardRedactionOptions options,
         IReadOnlyDictionary<string, IReadOnlyDictionary<int, string>> toUnicodeByFont,
-        IReadOnlyDictionary<string, PdfFontGlyphWidths> fontWidthsByFont)
+        IReadOnlyDictionary<string, PdfFontGlyphWidths> fontWidthsByFont,
+        List<PdfRedactionRectangle> rectangles,
+        HashSet<PdfObjectId> changedStreamIds,
+        List<PdfIndirectObject> objects)
     {
-        IReadOnlyList<PdfToken> tokens = PdfTokenizer.Tokenize(ContentStreamEncoding.GetBytes(content));
+        List<PdfToken> tokens = page.Tokens;
         Dictionary<int, string> rawTokenOverrides = [];
         HashSet<int> removedTokenIndices = [];
-        List<PdfRedactionRectangle> rectangles = [];
         int replacements = 0;
 
         bool inTextObject = false;
@@ -6672,7 +6668,7 @@ public sealed class PdfDocument
                 && tokens[index + 1].Kind == PdfTokenKind.Keyword
                 && IsSingleStringTextOperator(tokens[index + 1].Lexeme))
             {
-                string segment = PdfTextExtractor.DecodeTextToken(token, activeToUnicode);
+                string segment = PdfTextExtractor.DecodeTextToken(ref token, activeToUnicode);
                 string textOperator = tokens[index + 1].Lexeme;
                 if (lastShownBaselineY is double previousBaselineY)
                 {
@@ -6683,7 +6679,7 @@ public sealed class PdfDocument
                     }
                 }
 
-                PdfTextAnchorKey anchorKey = new(streamId.ObjectNumber, streamId.GenerationNumber, index);
+                PdfTextAnchorKey anchorKey = page.Anchor(index);
                 double effectiveLineHeight = ResolveRedactionLineHeight(fontSize, lineHeightEstimate);
                 if (rangesByAnchor.TryGetValue(anchorKey, out List<PdfTextSelectionRange>? ranges)
                     && (token.Kind == PdfTokenKind.HexString
@@ -6722,7 +6718,10 @@ public sealed class PdfDocument
                             out rangeReplacements,
                             out rangeRectangles)))
                 {
-                    replacements += rangeReplacements;
+                    if (!changedStreamIds.Contains(new(anchorKey.StreamObjectNumber, anchorKey.StreamObjectGeneration)))
+                    {
+                        replacements += rangeReplacements;
+                    }
                     if (rangeRectangles.Count > 0)
                     {
                         rectangles.AddRange(rangeRectangles);
@@ -6820,7 +6819,7 @@ public sealed class PdfDocument
 
                         if (PdfTextExtractor.IsTextStringToken(item))
                         {
-                            string segment = PdfTextExtractor.DecodeTextToken(item, activeToUnicode);
+                            string segment = PdfTextExtractor.DecodeTextToken(ref item, activeToUnicode);
                             if (lastShownBaselineY is double previousBaselineY)
                             {
                                 double shownDelta = Math.Abs(textY - previousBaselineY);
@@ -6830,7 +6829,7 @@ public sealed class PdfDocument
                                 }
                             }
 
-                            PdfTextAnchorKey anchorKey = new(streamId.ObjectNumber, streamId.GenerationNumber, itemIndex);
+                            PdfTextAnchorKey anchorKey = page.Anchor(itemIndex);
                             double effectiveLineHeight = ResolveRedactionLineHeight(fontSize, lineHeightEstimate);
                             if (rangesByAnchor.TryGetValue(anchorKey, out List<PdfTextSelectionRange>? ranges)
                                 && (item.Kind == PdfTokenKind.HexString
@@ -6869,7 +6868,10 @@ public sealed class PdfDocument
                                         out rangeReplacements,
                                         out rangeRectangles)))
                             {
-                                replacements += rangeReplacements;
+                                if (!changedStreamIds.Contains(new(anchorKey.StreamObjectNumber, anchorKey.StreamObjectGeneration)))
+                                {
+                                    replacements += rangeReplacements;
+                                }
                                 if (rangeRectangles.Count > 0)
                                 {
                                     rectangles.AddRange(rangeRectangles);
@@ -6903,12 +6905,23 @@ public sealed class PdfDocument
             index++;
         }
 
-        if (rawTokenOverrides.Count == 0 && removedTokenIndices.Count == 0)
+        foreach (TokenRange range in page.Streams)
         {
-            return (content, replacements, rectangles);
+            if (changedStreamIds.Contains(range.Id) ||
+                (!rawTokenOverrides.Keys.Any(i => i >= range.Start && i < range.End) &&
+                 !removedTokenIndices.Any(i => i >= range.Start && i < range.End)))
+            {
+                continue;
+            }
+
+            string updated = SerializeContentTokens(tokens, [], rawTokenOverrides, removedTokenIndices, range.Start, range.End);
+            PdfStreamObject stream = RequireStreamObject(range.Id, "Page contents");
+            ReadOnlyMemory<byte> encoded = EncodeContentStreamText(stream, updated, $"Page content stream {range.Id}");
+            ReplaceObject(objects, range.Id, new PdfStreamObject(stream.Dictionary, encoded));
+            changedStreamIds.Add(range.Id);
         }
 
-        return (SerializeContentTokens(tokens, [], rawTokenOverrides, removedTokenIndices), replacements, rectangles);
+        return replacements;
     }
 
     private static bool TryBuildAnchoredHardRedactionParts(
@@ -7730,8 +7743,8 @@ public sealed class PdfDocument
                 && tokens[index + 1].Kind == PdfTokenKind.Keyword
                 && IsSingleStringTextOperator(tokens[index + 1].Lexeme))
             {
+                string segment = PdfTextExtractor.DecodeTextToken(ref token, activeToUnicode);
                 bool supportsLiteralRewrite = token.Kind == PdfTokenKind.String;
-                string segment = PdfTextExtractor.DecodeTextToken(token, activeToUnicode);
                 string textOperator = tokens[index + 1].Lexeme;
                 if (lastShownBaselineY is double previousBaselineY)
                 {
@@ -8026,8 +8039,8 @@ public sealed class PdfDocument
 
                         if (PdfTextExtractor.IsTextStringToken(item))
                         {
+                            string segment = PdfTextExtractor.DecodeTextToken(ref item, activeToUnicode);
                             bool supportsLiteralRewrite = item.Kind == PdfTokenKind.String;
-                            string segment = PdfTextExtractor.DecodeTextToken(item, activeToUnicode);
                             if (lastShownBaselineY is double previousBaselineY)
                             {
                                 double shownDelta = Math.Abs(textY - previousBaselineY);
@@ -8851,10 +8864,12 @@ public sealed class PdfDocument
         IReadOnlyList<PdfToken> tokens,
         Dictionary<int, string> rewrittenStringTokens,
         Dictionary<int, string> rawTokenOverrides,
-        HashSet<int> removedTokenIndices)
+        HashSet<int> removedTokenIndices,
+        int start = 0,
+        int? end = null)
     {
         StringBuilder builder = new();
-        for (int index = 0; index < tokens.Count; index++)
+        for (int index = start; index < (end ?? tokens.Count); index++)
         {
             if (removedTokenIndices.Contains(index))
             {

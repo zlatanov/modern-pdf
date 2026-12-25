@@ -115,9 +115,9 @@ internal static class PdfObjectWriter
                     WriteAscii(writer, "\\t");
                     break;
                 default:
-                    if (!char.IsAscii(character))
+                    if (character > byte.MaxValue)
                     {
-                        throw new PdfFormatException("Non-ASCII literal strings are not supported in the current writer slice.");
+                        throw new PdfFormatException("PDF literal strings require byte values. Encode Unicode text before writing.");
                     }
 
                     writer.WriteByte((byte)character);

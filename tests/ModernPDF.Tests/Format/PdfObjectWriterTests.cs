@@ -49,7 +49,16 @@ public sealed class PdfObjectWriterTests
     }
 
     [Fact]
-    public void WriteRejectsNonAsciiLiteralStringCharacters()
+    public void WritePreservesLiteralStringBytes()
+    {
+        PdfToken token = Assert.Single(PdfTokenizer.Tokenize("(\\376\\377\\000A\\\r\n\\200)"u8));
+        Assert.Equal("\u00fe\u00ff\0A\u0080", token.Lexeme);
+        byte[] bytes = PdfObjectWriter.Write(new PdfStringObject(token.Lexeme));
+        Assert.Equal(token.Lexeme, Assert.Single(PdfTokenizer.Tokenize(bytes)).Lexeme);
+    }
+
+    [Fact]
+    public void WriteRejectsLiteralStringCharactersOutsideByteRange()
     {
         PdfStringObject value = new("smile 😀");
 

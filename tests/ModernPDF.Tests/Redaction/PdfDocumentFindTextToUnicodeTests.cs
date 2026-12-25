@@ -9,12 +9,14 @@ namespace ModernPDF.Tests.Redaction;
 
 public sealed class PdfDocumentFindTextToUnicodeTests
 {
-    [Fact]
-    public void FindTextAndHardRedactTextWorkForHexEncodedToUnicodeText()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FindTextAndHardRedactTextWorkForToUnicodeText(bool octal)
     {
         const string personName = "Примерен Тестов Потребител";
         const string identifier = "1234509876";
-        byte[] pdf = CreateHexEncodedToUnicodePdf(personName, identifier);
+        byte[] pdf = CreateHexEncodedToUnicodePdf(personName, identifier, octal);
 
         PdfDocument document = PdfDocument.Open(pdf);
         string extracted = document.ExtractText();
@@ -127,13 +129,46 @@ public sealed class PdfDocumentFindTextToUnicodeTests
         Assert.DoesNotContain(phrase, extracted, StringComparison.Ordinal);
     }
 
-    private static byte[] CreateHexEncodedToUnicodePdf(string name, string identifier)
+    [Fact]
+    public void RedactsOnlySelectedOccurrenceWhenFontOperandAndOperatorAreInSeparateStreams()
+    {
+        const string text = "Пример";
+        PdfDocument document = PdfDocument.Open(CreateHexEncodedToUnicodePdf(text, text, octal: true, split: true));
+        Assert.Equal(text + text, document.ExtractText());
+        Assert.Equal(document.ExtractText(), string.Concat(document.ExtractTextRegions().Select(r => r.Text)));
+        var matches = document.FindText(text);
+        Assert.Equal(2, matches.Count);
+        Assert.Equal(1, document.HardRedactText([matches[1]]));
+        PdfDocument reopened = PdfDocument.Open(document.Save());
+        Assert.Equal(text, reopened.ExtractText());
+        Assert.Equal(matches[0].Y, Assert.Single(reopened.ExtractTextRegions()).Y);
+    }
+
+    private static byte[] CreateHexEncodedToUnicodePdf(string name, string identifier, bool octal = false, bool split = false)
     {
         Dictionary<char, int> cidByCharacter = [];
         string nameHex = EncodeTextToCidHex(name, cidByCharacter);
         string identifierHex = EncodeTextToCidHex(identifier, cidByCharacter);
         string toUnicode = BuildToUnicodeCMap(cidByCharacter);
-        string content = $"BT /F1 12 Tf 72 720 Td <{nameHex}> Tj ET\nBT /F1 12 Tf 72 700 Td <{identifierHex}> Tj ET";
+        string operand = $"<{identifierHex}> Tj";
+        if (octal)
+        {
+            string literal = string.Concat(Convert.FromHexString(identifierHex)
+                .Select(static value => "\\" + Convert.ToString(value, 8).PadLeft(3, '0')));
+            operand = $"[({literal})] TJ";
+        }
+
+        string content = $"BT /F1 12 Tf 72 720 Td <{nameHex}> Tj ET\nBT /F1 12 Tf 72 700 Td {operand} ET";
+
+        string contents = "5 0 R";
+        string continuation = "";
+        if (split)
+        {
+            contents = "[5 0 R 7 0 R 8 0 R]";
+            int start = content.IndexOf(operand, StringComparison.Ordinal);
+            continuation = content[start..^5];
+            content = content[..start];
+        }
 
         using MemoryStream stream = new();
         List<long> objectOffsets = [];
@@ -147,10 +182,10 @@ public sealed class PdfDocumentFindTextToUnicodeTests
         AppendAscii(stream, "2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
 
         objectOffsets.Add(stream.Position);
-        AppendAscii(stream, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n");
+        AppendAscii(stream, $"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents {contents} >>\nendobj\n");
 
         objectOffsets.Add(stream.Position);
-        AppendAscii(stream, "4 0 obj\n<< /ToUnicode 6 0 R >>\nendobj\n");
+        AppendAscii(stream, "4 0 obj\n<< /Encoding /Identity-H /ToUnicode 6 0 R >>\nendobj\n");
 
         objectOffsets.Add(stream.Position);
         AppendAscii(stream, $"5 0 obj\n<< /Length {content.Length} >>\nstream\n{content}\nendstream\nendobj\n");
@@ -158,14 +193,23 @@ public sealed class PdfDocumentFindTextToUnicodeTests
         objectOffsets.Add(stream.Position);
         AppendAscii(stream, $"6 0 obj\n<< /Length {toUnicode.Length} >>\nstream\n{toUnicode}\nendstream\nendobj\n");
 
+        if (split)
+        {
+            objectOffsets.Add(stream.Position);
+            AppendAscii(stream, $"7 0 obj\n<< /Length {continuation.Length} >>\nstream\n{continuation}\nendstream\nendobj\n");
+            objectOffsets.Add(stream.Position);
+            AppendAscii(stream, "8 0 obj\n<< /Length 5 >>\nstream\nTJ ET\nendstream\nendobj\n");
+        }
+
+        int size = objectOffsets.Count + 1;
         long xrefOffset = stream.Position;
-        AppendAscii(stream, "xref\n0 7\n0000000000 65535 f \n");
+        AppendAscii(stream, $"xref\n0 {size}\n0000000000 65535 f \n");
         foreach (long objectOffset in objectOffsets)
         {
             AppendAscii(stream, $"{objectOffset:D10} 00000 n \n");
         }
 
-        AppendAscii(stream, "trailer\n<< /Size 7 /Root 1 0 R >>\n");
+        AppendAscii(stream, $"trailer\n<< /Size {size} /Root 1 0 R >>\n");
         AppendAscii(stream, $"startxref\n{xrefOffset}\n%%EOF");
         return stream.ToArray();
     }

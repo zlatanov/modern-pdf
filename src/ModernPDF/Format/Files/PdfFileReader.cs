@@ -310,7 +310,6 @@ internal static class PdfFileReader
             indexRanges.Add((0, size));
         }
 
-        ValidateDecodeParameters(dictionary, context: "Cross-reference stream");
         byte[] decodedStreamData = DecodeStreamData(xrefStream, context: "cross-reference stream");
 
         Dictionary<int, PdfXrefEntry> inUseEntries = [];
@@ -595,7 +594,6 @@ internal static class PdfFileReader
             throw new PdfFormatException($"Object stream object {objectStreamNumber} is not a stream.");
         }
 
-        ValidateDecodeParameters(objectStream.Dictionary, context: "Object stream");
         byte[] decodedData = DecodeStreamData(objectStream, context: "object stream");
 
         int objectCount = GetRequiredNonNegativeIntegerValue(
@@ -747,18 +745,23 @@ internal static class PdfFileReader
     private static byte[] DecodeStreamData(PdfStreamObject streamObject, string context)
     {
         List<string> filters = GetFilterNames(streamObject.Dictionary);
-        if (filters.Count == 0)
+        byte[] data = streamObject.Data.ToArray();
+        TryGetDictionaryEntry(streamObject.Dictionary, "DecodeParms", out PdfObject? parameters);
+        if (parameters is PdfArrayObject array && array.Items.Count != filters.Count)
         {
-            return streamObject.Data.ToArray();
+            throw new PdfFormatException($"Filter and DecodeParms arrays have different lengths in {context}.");
         }
 
-        byte[] data = streamObject.Data.ToArray();
-        foreach (string filter in filters)
+        for (int index = 0; index < filters.Count; index++)
         {
+            string filter = filters[index];
             if (string.Equals(filter, "FlateDecode", StringComparison.Ordinal)
                 || string.Equals(filter, "Fl", StringComparison.Ordinal))
             {
-                data = DecodeFlateData(data, context);
+                PdfObject? options = parameters is PdfArrayObject items
+                    ? items.Items[index]
+                    : index == 0 ? parameters : null;
+                data = DecodePredictor(DecodeFlateData(data, context), options, context);
                 continue;
             }
 
@@ -771,7 +774,6 @@ internal static class PdfFileReader
     internal static byte[] DecodeStreamDataForExtraction(PdfStreamObject streamObject, string context)
     {
         ArgumentNullException.ThrowIfNull(streamObject);
-        ValidateDecodeParameters(streamObject.Dictionary, context);
         return DecodeStreamData(streamObject, context);
     }
 
@@ -822,48 +824,55 @@ internal static class PdfFileReader
         }
     }
 
-    private static void ValidateDecodeParameters(PdfDictionaryObject dictionary, string context)
+    private static byte[] DecodePredictor(byte[] data, PdfObject? parameters, string context)
     {
-        if (!TryGetDictionaryEntry(dictionary, "DecodeParms", out PdfObject? decodeParmsObject))
+        if (parameters is null or PdfNullObject)
         {
-            return;
+            return data;
         }
 
-        List<PdfObject> parameterItems = [];
-        if (decodeParmsObject is PdfArrayObject parameterArray)
+        if (parameters is not PdfDictionaryObject dictionary)
         {
-            parameterItems.AddRange(parameterArray.Items);
-        }
-        else
-        {
-            parameterItems.Add(decodeParmsObject);
+            throw new PdfFormatException($"Invalid DecodeParms in {context}.");
         }
 
-        foreach (PdfObject parameterItem in parameterItems)
+        int Read(string name, int fallback) =>
+            TryGetDictionaryEntry(dictionary, name, out PdfObject? value)
+                ? GetRequiredNonNegativeIntegerValue(value, $"Invalid /{name} in {context}.")
+                : fallback;
+
+        int predictor = Read("Predictor", 1);
+        if (predictor == 1)
         {
-            if (parameterItem is PdfNullObject)
-            {
-                continue;
-            }
-
-            if (parameterItem is not PdfDictionaryObject parameterDictionary)
-            {
-                throw new PdfFormatException($"{context} '/DecodeParms' must be a dictionary, null, or an array of those values.");
-            }
-
-            if (!TryGetDictionaryEntry(parameterDictionary, "Predictor", out PdfObject? predictorValue))
-            {
-                continue;
-            }
-
-            int predictor = GetRequiredNonNegativeIntegerValue(
-                predictorValue,
-                $"{context} '/DecodeParms /Predictor' must be a non-negative integer.");
-            if (predictor != 1)
-            {
-                throw new PdfFormatException($"{context} '/DecodeParms /Predictor' values other than 1 are not supported.");
-            }
+            return data;
         }
+
+        if (predictor is < 10 or > 15)
+        {
+            throw new PdfFormatException($"Unsupported /Predictor {predictor} in {context}.");
+        }
+
+        int colors = Read("Colors", 1);
+        int bits = Read("BitsPerComponent", 8);
+        int columns = Read("Columns", 1);
+        if (colors is < 1 or > 32 || columns < 1 || bits is not (1 or 2 or 4 or 8 or 16))
+        {
+            throw new PdfFormatException($"Invalid PNG predictor dimensions in {context}.");
+        }
+
+        int bitsPerPixel = colors * bits;
+        long rowLength = (((long)columns * bitsPerPixel) + 7) / 8;
+        if (rowLength >= int.MaxValue)
+        {
+            throw new PdfFormatException($"PNG predictor row too large in {context}.");
+        }
+
+        if (!PngRowDecoder.TryDecode(data, (int)rowLength, (bitsPerPixel + 7) / 8, out byte[]? result, out string? error))
+        {
+            throw new PdfFormatException($"{context}: {error}");
+        }
+
+        return result!;
     }
 
     private static bool TryGetDictionaryEntry(PdfDictionaryObject dictionary, string key, [NotNullWhen(true)] out PdfObject? value)

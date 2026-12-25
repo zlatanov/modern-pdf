@@ -333,10 +333,12 @@ public sealed class PdfFileReaderTests
         Assert.Equal(1, count.Value);
     }
 
-    [Fact]
-    public void ReadParsesXrefStreamWithFlateCompressedObjectStream()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReadParsesXrefStreamWithFlateCompressedObjectStream(bool pngUp)
     {
-        byte[] bytes = CreateXrefStreamPdfWithCompressedObjectStream();
+        byte[] bytes = CreateXrefStreamPdfWithCompressedObjectStream(pngUp: pngUp);
 
         PdfFile parsed = PdfFileReader.Read(bytes);
 
@@ -540,7 +542,7 @@ public sealed class PdfFileReaderTests
         return System.Text.Encoding.ASCII.GetBytes(firstRevision + object2V2 + secondRevisionXref);
     }
 
-    private static byte[] CreateXrefStreamPdfWithCompressedObjectStream(string xrefFilterName = "FlateDecode")
+    private static byte[] CreateXrefStreamPdfWithCompressedObjectStream(string xrefFilterName = "FlateDecode", bool pngUp = false)
     {
         const string header = "%PDF-2.0\n";
         const string object1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
@@ -560,10 +562,30 @@ public sealed class PdfFileReaderTests
         int object5Offset = object4Offset + object4Prefix.Length + objectStreamData.Length + object4Suffix.Length;
 
         byte[] xrefStreamPayload = BuildXrefStreamPayload(object1Offset, object4Offset, object5Offset);
+        string decodeParms = string.Empty;
+        if (pngUp)
+        {
+            const int columns = 7;
+            decodeParms = "/DecodeParms << /Columns 7 /Predictor 12 >> ";
+            List<byte> encoded = [];
+            for (int offset = 0; offset < xrefStreamPayload.Length; offset++)
+            {
+                if (offset % columns == 0)
+                {
+                    encoded.Add(2);
+                }
+
+                int up = offset >= columns ? xrefStreamPayload[offset - columns] : 0;
+                encoded.Add(unchecked((byte)(xrefStreamPayload[offset] - up)));
+            }
+
+            xrefStreamPayload = encoded.ToArray();
+        }
+
         byte[] xrefStreamData = CompressZlib(xrefStreamPayload);
         string object5PrefixText =
             "5 0 obj\n"
-            + $"<< /Type /XRef /Size 6 /Root 1 0 R /W [1 4 2] /Index [0 6] /Filter /{xrefFilterName} /Length {xrefStreamData.Length} >>\n"
+            + $"<< /Type /XRef /Size 6 /Root 1 0 R /W [1 4 2] /Index [0 6] /Filter /{xrefFilterName} {decodeParms}/Length {xrefStreamData.Length} >>\n"
             + "stream\n";
         byte[] object5Prefix = System.Text.Encoding.ASCII.GetBytes(object5PrefixText);
         byte[] object5Suffix = System.Text.Encoding.ASCII.GetBytes("\nendstream\nendobj\n");
