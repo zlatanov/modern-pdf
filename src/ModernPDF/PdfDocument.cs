@@ -21,7 +21,7 @@ namespace ModernPDF;
 /// <summary>
 /// Represents an in-memory PDF document that supports reading, editing, and writing.
 /// </summary>
-public sealed class PdfDocument
+public sealed partial class PdfDocument
 {
     private static readonly HashSet<string> SupportedCmsSubFilters =
     [

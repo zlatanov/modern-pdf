@@ -551,7 +551,13 @@ internal static class PdfFileReader
 
     private static PdfIndirectObject ParseIndirectObjectAtOffset(ReadOnlySpan<byte> bytes, int objectOffset)
     {
-        string objectTail = Encoding.ASCII.GetString(bytes[objectOffset..]);
+        // Each xref entry points into the same buffer. Decoding the entire suffix
+        // per object costs quadratic work on multi-page scans. Stream bytes are
+        // still read from the original buffer using the dictionary length.
+        ReadOnlySpan<byte> tail = bytes[objectOffset..];
+        int marker = tail.IndexOf("endobj"u8);
+        if (marker < 0) throw new PdfFormatException("Missing endobj marker.");
+        string objectTail = Encoding.ASCII.GetString(tail[..(marker + "endobj".Length)]);
         int cursor = 0;
 
         int objectNumber = ReadInteger(objectTail, ref cursor);

@@ -7,6 +7,7 @@ ModernPDF is a managed, cross-platform `.NET 10` library for reading, writing, e
 - Create, open, edit, and save PDF documents
 - Text extraction
 - Page/content editing
+- Extract encoded image XObjects and placement matrices per page or across the document with `ExtractImages`
 - JPEG/PNG image page authoring and replacement
 - Vector shape drawing with styling, transforms, gradients, clipping, and shape IDs
 - Hard/soft redaction APIs (literal and pattern-based)

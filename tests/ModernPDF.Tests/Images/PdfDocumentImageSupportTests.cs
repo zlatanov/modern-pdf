@@ -5,6 +5,23 @@ namespace ModernPDF.Tests;
 public sealed class PdfDocumentImageSupportTests
 {
     [Fact]
+    public void ExtractImagesReturnsEncodedDataAndEveryPlacement()
+    {
+        var document = PdfDocument.Create();
+        var jpeg = GetSampleJpegBytes();
+        document.AddImagePage(jpeg);
+        document.AddPageImage(0, jpeg, new() { X = 10, Y = 40, Width = 60, Height = 60, PreserveAspectRatio = false });
+        document.AddImagePage(GetSamplePngBytes());
+        var saved = PdfDocument.Open(document.Save());
+        Assert.Equal(3, saved.ExtractImages().Count());
+        var images = saved.ExtractImages(0);
+        Assert.Equal(2, images.Count);
+        Assert.Equal(jpeg, images[1].Data.ToArray());
+        Assert.Equal("DCTDecode", Assert.Single(images[1].Filters));
+        Assert.Equal(new System.Numerics.Matrix3x2(60, 0, 0, 60, 10, 40), images[1].Transform);
+        Assert.Equal("FlateDecode", Assert.Single(saved.ExtractImages(1)).Filters.Single());
+    }
+    [Fact]
     public void AddImagePageEmbedsJpegImageXObject()
     {
         PdfDocument document = PdfDocument.Create();
